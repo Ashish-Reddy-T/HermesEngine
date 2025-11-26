@@ -1,4 +1,4 @@
-# Hermes_2
+# Hermes
 
 ## What was Built
 
@@ -46,7 +46,7 @@ Components Implemented:
     2. Transform against historical operations
     3. Apply to document
 
----
+
 
 ### Frontend (HTML/JavaScript)
 
@@ -67,5 +67,32 @@ __Start the Server__
 
 ```bash
 git clone https://github.com/Ashish-Reddy-T/HermesEngine.git
-cd hermes
+cd HermesEngine/
+uvicorn src.main:app --reload
 ```
+
+__Open Multiple Clients__
+1. Open `http://localhost:8000` in multiple browser tabs
+2. Each tab represents a different user (auto-generated UUID+color)
+3. Start typing in any tab - changes appear in real-time across all tabs
+
+__What You'll See__
+- __Header__: User ID with unique color
+- __Text Editor__: Collaborative editing area
+- __Remote Cursors__: Colored vertical bars showing other users' positions
+- __Operation Log__: Real-time feed of operations received
+
+
+---
+
+## Current Limitations & Future Enhancements
+
+| Feature | Current | Future |
+| -- |-- | -- |
+Cursor Positioning | Cursor rendering uses "mirror div" technique with extensive CSS matching. May be slightly off (~1-2 pixels) due to browser rendering differences | Use a library like `textarea-caret` or switch to `contenteditable` div
+Scalability | In-memory storage (data lost on server restart) | Integrate Redis for operation log, PostgreSQL for documents
+Advanced OT | Character-level INSERT/DELETE only | Support for formatting, rich text, multi-character operations
+Performance | Re-renders all remote cursors on every operation | Transform cursor positions via OT, selective updates
+Security | No authentication or authorization | User accounts, room permissions, operation validation
+
+---
