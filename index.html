@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hermes MVP</title>
+    <style>
+        body {
+            font-family: sans-serif;
+            max-width: 800px;
+            margin: 2rem auto;
+            padding: 0 1rem;
+            position: relative;
+        }
+
+        .editor-container {
+            position: relative;
+        }
+
+        #editor {
+            width: 100%;
+            height: 300px;
+            padding: 10px;
+            border: 1px solid #ccc;
+            font-family: monospace;
+            font-size: 14px;
+            line-height: 20px;
+            resize: none;
+            background: transparent;
+            z-index: 2;
+            position: relative;
+        }
+
+        #status {
+            margin-top: 10px;
+            color: #666;
+        }
+
+        .log {
+            background: #f0f0f0;
+            padding: 10px;
+            height: 150px;
+            overflow-y: scroll;
+            margin-top: 20px;
+            font-size: 0.8rem;
+        }
+
+        /* Cursor Styles */
+        .remote-cursor {
+            position: absolute;
+            width: 2px;
+            height: 20px;
+            pointer-events: none;
+            z-index: 1;
+            transition: all 0.1s ease;
+        }
+
+        .remote-cursor-label {
+            position: absolute;
+            top: -15px;
+            left: 0;
+            font-size: 10px;
+            color: white;
+            padding: 2px 4px;
+            border-radius: 3px;
+            white-space: nowrap;
+        }
+
+        /* Mirror Div for calculating coordinates */
+        #mirror-div {
+            position: absolute;
+            top: 0;
+            left: 0;
+            visibility: hidden;
+            white-space: pre-wrap;
+            word-wrap: break-word;
+            font-family: monospace;
+            font-size: 14px;
+            line-height: 20px;
+            padding: 10px;
+            width: 100%;
+            /* Will be set by JS to match editor */
+            border: 1px solid transparent;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>Hermes Real-Time Editor</h1>
+    <p>Open this page in multiple tabs to test synchronization.</p>
+
+    <div class="editor-container">
+        <textarea id="editor"></textarea>
+        <div id="mirror-div"></div>
+        <div id="cursors-layer"></div>
+    </div>
+
+    <div id="status">Connecting...</div>
+
+    <h3>Operation Log</h3>
+    <div id="log" class="log"></div>
+
+    <script>
+        const roomId = "room1";
+        const userId = (crypto.randomUUID ? crypto.randomUUID() : "user_" + Math.floor(Math.random() * 100000)).split('-')[0];
+        const userColor = '#' + Math.floor(Math.random() * 16777215).toString(16);
+
+        const ws = new WebSocket(`ws://${location.host}/ws/${roomId}/${userId}`);
+        const editor = document.getElementById("editor");
+        const status = document.getElementById("status");
+        const logDiv = document.getElementById("log");
+        const cursorsLayer = document.getElementById("cursors-layer");
+        const mirrorDiv = document.getElementById("mirror-div");
+
+        let currentRevision = 0;
+        let isLocalChange = false;
+
+        // Operation Queue
+        let isWaitingForAck = false;
+        const opQueue = []; // Queue of operations generated locally but not yet sent
+
+        // Sync mirror div width and styles
+        function syncMirrorStyles() {
+            const styles = getComputedStyle(editor);
+            mirrorDiv.style.width = styles.width;
+            mirrorDiv.style.padding = styles.padding;
+            mirrorDiv.style.border = styles.border;
+            mirrorDiv.style.fontFamily = styles.fontFamily;
+            mirrorDiv.style.fontSize = styles.fontSize;
+            mirrorDiv.style.lineHeight = styles.lineHeight;
+            mirrorDiv.style.letterSpacing = styles.letterSpacing;
+            mirrorDiv.style.whiteSpace = 'pre-wrap';
+            mirrorDiv.style.wordWrap = 'break-word';
+            mirrorDiv.style.overflowWrap = 'break-word';
+            mirrorDiv.style.boxSizing = styles.boxSizing;
+            mirrorDiv.style.textRendering = styles.textRendering;
+        }
+
+        new ResizeObserver(syncMirrorStyles).observe(editor);
+        // Initial sync
+        setTimeout(syncMirrorStyles, 100);
+
+        document.querySelector('h1').style.color = userColor;
+        document.querySelector('h1').innerText += ` (${userId})`;
+
+        function log(msg, color = 'black') {
+            const div = document.createElement("div");
+            div.innerHTML = `<span style="color: #999">[${new Date().toLocaleTimeString()}]</span> <span style="color: ${color}">${msg}</span>`;
+            logDiv.prepend(div);
+        }
+
+        ws.onopen = () => {
+            status.textContent = `Connected as ${userId}`;
+            status.style.color = userColor;
+            log(`WebSocket connected as <b>${userId}</b>`, userColor);
+            sendCursor();
+        };
+
+        ws.onclose = () => {
+            status.textContent = "Disconnected";
+            log("WebSocket disconnected", 'red');
+        };
+
+        ws.onmessage = (event) => {
+            const msg = JSON.parse(event.data);
+
+            if (msg.type === "INIT") {
+                isLocalChange = true;
+                editor.value = msg.data.content;
+                currentRevision = msg.data.revision;
+                lastValue = msg.data.content; // Initialize lastValue
+                isLocalChange = false;
+                log(`Initialized with content (rev ${currentRevision})`, 'green');
+            }
+            else if (msg.type === "BROADCAST") {
+                let op = msg.data;
+
+                // Client-Side OT: Transform incoming op against all pending ops
+                // AND transform pending ops against incoming op.
+
+                const newQueue = [];
+                for (let i = 0; i < opQueue.length; i++) {
+                    let pending = opQueue[i].data;
+
+                    // Transform incoming 'op' against 'pending' (to apply locally)
+                    const newOp = transform(op, pending);
+
+                    // Transform 'pending' against 'op' (to keep in queue for server)
+                    const newPending = transform(pending, op);
+
+                    op = newOp; // Use transformed op for next pending op
+                    opQueue[i].data = newPending; // Update queue
+                }
+
+                log(`Received ${op.type} from <b>${op.user_id}</b>`, 'blue');
+                applyOperation(op);
+                currentRevision = op.revision;
+            }
+            else if (msg.type === "ACK") {
+                const op = msg.data;
+                currentRevision = op.revision;
+                isWaitingForAck = false;
+                processQueue(); // Send next if any
+            }
+            else if (msg.type === "CURSOR") {
+                updateRemoteCursor(msg.data);
+            }
+        };
+
+        // --- OT Logic (Ported from Python) ---
+        function transform(newOp, appliedOp) {
+            let newPos = newOp.position;
+            let newText = newOp.text;
+
+            if (newOp.type === "INSERT" && appliedOp.type === "INSERT") {
+                if (newOp.position < appliedOp.position) {
+                    // newOp is left, no change
+                } else if (newOp.position > appliedOp.position) {
+                    newPos += appliedOp.text.length;
+                } else {
+                    // Tie-breaker
+                    if (newOp.user_id < appliedOp.user_id) {
+                        // newOp wins left
+                    } else {
+                        newPos += appliedOp.text.length;
+                    }
+                }
+            }
+            else if (newOp.type === "INSERT" && appliedOp.type === "DELETE") {
+                if (newOp.position <= appliedOp.position) {
+                    // Insert before delete, no change
+                } else if (newOp.position > appliedOp.position + appliedOp.text.length) {
+                    newPos -= appliedOp.text.length;
+                } else {
+                    // Insert inside delete - shift to start of delete
+                    newPos = appliedOp.position;
+                }
+            }
+            else if (newOp.type === "DELETE" && appliedOp.type === "INSERT") {
+                if (newOp.position < appliedOp.position) {
+                    // Delete before insert
+                } else if (newOp.position >= appliedOp.position) {
+                    newPos += appliedOp.text.length;
+                }
+            }
+            else if (newOp.type === "DELETE" && appliedOp.type === "DELETE") {
+                if (newOp.position < appliedOp.position) {
+                    // Delete before delete
+                } else if (newOp.position > appliedOp.position) {
+                    newPos -= appliedOp.text.length;
+                } else {
+                    // Overlap/Same - for MVP assume same start
+                }
+            }
+
+            return {
+                ...newOp,
+                position: newPos,
+                text: newText
+            };
+        }
+        // --- End OT Logic ---
+
+        function processQueue() {
+            if (isWaitingForAck || opQueue.length === 0) return;
+
+            const op = opQueue.shift();
+            op.data.revision = currentRevision; // Update revision to current before sending
+
+            isWaitingForAck = true;
+            ws.send(JSON.stringify(op));
+        }
+
+        // --- Cursor Logic ---
+        function sendCursor() {
+            if (ws.readyState !== WebSocket.OPEN) return;
+            const pos = editor.selectionStart;
+            ws.send(JSON.stringify({
+                type: "CURSOR",
+                data: {
+                    user_id: userId,
+                    position: pos,
+                    color: userColor
+                }
+            }));
+        }
+
+        editor.addEventListener('click', sendCursor);
+        editor.addEventListener('keyup', sendCursor);
+        editor.addEventListener('scroll', () => {
+            sendCursor();
+        });
+
+        function updateRemoteCursor(data) {
+            if (data.user_id === userId) return;
+
+            let cursor = document.getElementById(`cursor-${data.user_id}`);
+            if (!cursor) {
+                cursor = document.createElement('div');
+                cursor.id = `cursor-${data.user_id}`;
+                cursor.className = 'remote-cursor';
+
+                const label = document.createElement('div');
+                label.className = 'remote-cursor-label';
+                label.textContent = data.user_id;
+                cursor.appendChild(label);
+
+                cursorsLayer.appendChild(cursor);
+            }
+
+            cursor.style.backgroundColor = data.color;
+            cursor.querySelector('.remote-cursor-label').style.backgroundColor = data.color;
+
+            // Store position data on element for re-calc if needed
+            cursor.dataset.position = data.position;
+
+            renderCursor(cursor, data.position);
+        }
+
+        function renderCursor(cursorElement, position) {
+            const coords = getCoordinates(position);
+            cursorElement.style.left = coords.left + 'px';
+            cursorElement.style.top = coords.top + 'px';
+        }
+
+        function getCoordinates(position) {
+            const text = editor.value;
+            const subText = text.substring(0, position);
+
+            mirrorDiv.textContent = subText;
+
+            const span = document.createElement('span');
+            span.textContent = "|";
+            mirrorDiv.appendChild(span);
+
+            const rect = span.getBoundingClientRect();
+            const mirrorRect = mirrorDiv.getBoundingClientRect();
+
+            const editorPaddingLeft = parseFloat(getComputedStyle(editor).paddingLeft);
+            const editorPaddingTop = parseFloat(getComputedStyle(editor).paddingTop);
+
+            return {
+                left: (rect.left - mirrorRect.left) + editorPaddingLeft - editor.scrollLeft,
+                top: (rect.top - mirrorRect.top) + editorPaddingTop - editor.scrollTop
+            };
+        }
+
+        // --- End Cursor Logic ---
+
+        function applyOperation(op) {
+            isLocalChange = true;
+            const text = editor.value;
+            const pos = op.position;
+
+            const selectionStart = editor.selectionStart;
+            const selectionEnd = editor.selectionEnd;
+
+            let newText = text;
+            if (op.type === "INSERT") {
+                newText = text.slice(0, pos) + op.text + text.slice(pos);
+            } else if (op.type === "DELETE") {
+                newText = text.slice(0, pos) + text.slice(pos + op.text.length);
+            }
+
+            editor.value = newText;
+            lastValue = newText; // CRITICAL: Update lastValue to prevent duplication
+
+            // Adjust cursor
+            let newSelectionStart = selectionStart;
+            let newSelectionEnd = selectionEnd;
+
+            if (op.type === "INSERT") {
+                if (selectionStart > pos) {
+                    newSelectionStart += op.text.length;
+                    newSelectionEnd += op.text.length;
+                }
+            } else if (op.type === "DELETE") {
+                if (selectionStart > pos) {
+                    newSelectionStart = Math.max(pos, selectionStart - op.text.length);
+                    newSelectionEnd = Math.max(pos, selectionEnd - op.text.length);
+                }
+            }
+
+            editor.setSelectionRange(newSelectionStart, newSelectionEnd);
+            isLocalChange = false;
+
+            // Re-render all remote cursors because text shifted
+            document.querySelectorAll('.remote-cursor').forEach(cursor => {
+                if (cursor.dataset.position) {
+                    renderCursor(cursor, parseInt(cursor.dataset.position));
+                }
+            });
+        }
+
+        let lastValue = "";
+
+        editor.addEventListener("input", (e) => {
+            if (isLocalChange) {
+                lastValue = editor.value;
+                return;
+            }
+
+            const newValue = editor.value;
+            const diff = getDiff(lastValue, newValue);
+
+            if (diff) {
+                const op = {
+                    type: "SYNC",
+                    data: {
+                        type: diff.type,
+                        position: diff.position,
+                        text: diff.text,
+                        user_id: userId,
+                        revision: currentRevision // Will be updated in processQueue
+                    }
+                };
+
+                opQueue.push(op);
+                processQueue();
+
+                sendCursor();
+            }
+
+            lastValue = newValue;
+        });
+
+        function getDiff(oldText, newText) {
+            if (newText.length > oldText.length) {
+                for (let i = 0; i < oldText.length; i++) {
+                    if (oldText[i] !== newText[i]) {
+                        return { type: "INSERT", position: i, text: newText.slice(i, i + (newText.length - oldText.length)) };
+                    }
+                }
+                return { type: "INSERT", position: oldText.length, text: newText.slice(oldText.length) };
+            } else if (newText.length < oldText.length) {
+                for (let i = 0; i < newText.length; i++) {
+                    if (oldText[i] !== newText[i]) {
+                        return { type: "DELETE", position: i, text: oldText.slice(i, i + (oldText.length - newText.length)) };
+                    }
+                }
+                return { type: "DELETE", position: newText.length, text: oldText.slice(newText.length) };
+            }
+            return null;
+        }
+    </script>
+</body>
+
+</html>
